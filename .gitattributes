@@ -1,2 +1,5 @@
-# Auto detect text files and perform LF normalization
-* text=auto
+# Shell scripts must keep LF line endings, or bash (WSL / Git Bash) fails with "\r: command not found".
+*.sh   text eol=lf
+*.py   text eol=lf
+*.yaml text eol=lf
+*.ps1  text eol=crlf

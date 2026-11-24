@@ -1,0 +1,10 @@
+{
+  "terminal.integrated.env.linux": {
+    "AWS_SHARED_CREDENTIALS_FILE": "${workspaceFolder}/.aws/credentials",
+    "AWS_CONFIG_FILE": "${workspaceFolder}/.aws/config"
+  },
+  "terminal.integrated.env.windows": {
+    "AWS_SHARED_CREDENTIALS_FILE": "${workspaceFolder}\\.aws\\credentials",
+    "AWS_CONFIG_FILE": "${workspaceFolder}\\.aws\\config"
+  }
+}

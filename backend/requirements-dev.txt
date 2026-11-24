@@ -1,0 +1,2 @@
+boto3
+moto[dynamodb,s3,sqs,sns]>=5

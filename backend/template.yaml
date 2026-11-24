@@ -1,0 +1,395 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Emergency Cloud Cam backend (AWS Academy Learner Lab). Phones upload 10 s
+  video chunks straight to S3; Lambda + FFmpeg merges them into one video.
+  Every function uses the pre-made LabRole (Learner Lab cannot create IAM roles).
+
+Parameters:
+  OpsEmail:
+    Type: String
+    Description: Email that receives system alarms (DLQ / merge errors)
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+  IdleTimeoutSeconds:
+    Type: Number
+    Default: 60
+    MinValue: 30
+    Description: Merge a session after this many seconds without a new chunk
+  LogRetentionDays:
+    Type: Number
+    Default: 7
+    AllowedValues: [1, 3, 5, 7, 14, 30]
+
+Globals:
+  Function:
+    Runtime: python3.14
+    Architectures: [arm64]
+    CodeUri: src/
+    MemorySize: 256
+    Timeout: 10
+    Environment:
+      Variables:
+        STACK_NAME: !Ref AWS::StackName
+        # Built from a string (not !Ref Bucket) to avoid a circular
+        # dependency between the bucket notification and the functions.
+        BUCKET: !Sub ${AWS::StackName}-videos-${AWS::AccountId}
+        SESSIONS_TABLE: !Ref SessionsTable
+        CONTACTS_TABLE: !Ref ContactsTable
+        MERGE_QUEUE_URL: !Ref MergeQueue
+        IDLE_TIMEOUT_SECONDS: !Ref IdleTimeoutSeconds
+
+Resources:
+  # ------------------------------------------------------------------ Cognito
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub ${AWS::StackName}-users
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      MfaConfiguration: "OFF"
+      AccountRecoverySetting:
+        RecoveryMechanisms: [{Name: verified_email, Priority: 1}]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      Schema:
+        - {Name: email, AttributeDataType: String, Required: true, Mutable: true}
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub ${AWS::StackName}-mobile
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      # SRP for the app; USER_PASSWORD_AUTH lets test scripts log in from the CLI.
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH, ALLOW_USER_PASSWORD_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits: {AccessToken: minutes, IdToken: minutes, RefreshToken: days}
+
+  # ------------------------------------------------------------------ API
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      DefaultRouteSettings:
+        ThrottlingRateLimit: 10   # protects the 10-concurrent-Lambda lab limit
+        ThrottlingBurstLimit: 20
+      Auth:
+        DefaultAuthorizer: CognitoJwt
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
+              audience: [!Ref UserPoolClient]
+
+  # ------------------------------------------------------------------ Storage
+  VideoBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub ${AWS::StackName}-videos-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}
+
+  SessionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${AWS::StackName}-sessions
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: userId, AttributeType: S}
+        - {AttributeName: sessionId, AttributeType: S}
+        - {AttributeName: activeFlag, AttributeType: S}
+        - {AttributeName: lastChunkAt, AttributeType: N}
+      KeySchema:
+        - {AttributeName: userId, KeyType: HASH}
+        - {AttributeName: sessionId, KeyType: RANGE}
+      GlobalSecondaryIndexes:
+        # Sparse: only sessions with activeFlag (status RECORDING) appear here.
+        - IndexName: ActiveSessions
+          KeySchema:
+            - {AttributeName: activeFlag, KeyType: HASH}
+            - {AttributeName: lastChunkAt, KeyType: RANGE}
+          Projection:
+            ProjectionType: KEYS_ONLY
+
+  ContactsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${AWS::StackName}-contacts
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: userId, AttributeType: S}
+        - {AttributeName: contactEmail, AttributeType: S}
+      KeySchema:
+        - {AttributeName: userId, KeyType: HASH}
+        - {AttributeName: contactEmail, KeyType: RANGE}
+
+  # ------------------------------------------------------------------ Queue
+  MergeDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${AWS::StackName}-merge-dlq
+      MessageRetentionPeriod: 1209600  # 14 days
+
+  MergeQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${AWS::StackName}-merge
+      VisibilityTimeout: 1800  # 6x the Merge function timeout
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt MergeDLQ.Arn
+        maxReceiveCount: 3
+
+  # ------------------------------------------------------------------ Alerts
+  OpsAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${AWS::StackName}-ops-alerts
+
+  OpsAlertsSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref OpsAlertsTopic
+      Protocol: email
+      Endpoint: !Ref OpsEmail
+
+  MergeDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-merge-dlq-not-empty
+      AlarmDescription: A merge failed 3 times and was moved to the dead-letter queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt MergeDLQ.QueueName}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  MergeErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-merge-errors
+      AlarmDescription: The Merge function raised an error
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref MergeFunction}]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  # ------------------------------------------------------------------ FFmpeg
+  FfmpegLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub ${AWS::StackName}-ffmpeg
+      Description: Static FFmpeg (arm64), available at /opt/bin/ffmpeg
+      ContentUri: layers/ffmpeg/
+      CompatibleArchitectures: [arm64]
+      CompatibleRuntimes: [python3.14]
+      RetentionPolicy: Delete
+
+  # ------------------------------------------------------------------ Log groups (7-day retention)
+  StartSessionLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-start-session", RetentionInDays: !Ref LogRetentionDays}
+  UploadUrlLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-upload-url", RetentionInDays: !Ref LogRetentionDays}
+  EndSessionLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-end-session", RetentionInDays: !Ref LogRetentionDays}
+  SessionsReadLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-sessions-read", RetentionInDays: !Ref LogRetentionDays}
+  DeleteSessionLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-delete-session", RetentionInDays: !Ref LogRetentionDays}
+  ContactsLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-contacts", RetentionInDays: !Ref LogRetentionDays}
+  OnChunkLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-on-chunk", RetentionInDays: !Ref LogRetentionDays}
+  SweeperLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-sweeper", RetentionInDays: !Ref LogRetentionDays}
+  MergeLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-merge", RetentionInDays: !Ref LogRetentionDays}
+
+  # ------------------------------------------------------------------ Functions
+  StartSessionFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: StartSessionLogs
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-start-session
+      Handler: start_session.handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Events:
+        Start:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: /sessions, Method: POST}
+
+  UploadUrlFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: UploadUrlLogs
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-upload-url
+      Handler: upload_url.handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Events:
+        Url:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: "/sessions/{id}/chunks/{n}/url", Method: POST}
+
+  EndSessionFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: EndSessionLogs
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-end-session
+      Handler: end_session.handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Events:
+        End:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: "/sessions/{id}/end", Method: POST}
+
+  SessionsReadFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: SessionsReadLogs
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-sessions-read
+      Handler: sessions_read.handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Events:
+        List:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: /sessions, Method: GET}
+        Get:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: "/sessions/{id}", Method: GET}
+
+  DeleteSessionFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: DeleteSessionLogs
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-delete-session
+      Handler: delete_session.handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 30  # long sessions can have hundreds of chunks
+      Events:
+        Delete:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: "/sessions/{id}", Method: DELETE}
+
+  ContactsFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: ContactsLogs
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-contacts
+      Handler: contacts.handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Events:
+        List:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: /contacts, Method: GET}
+        Add:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: /contacts, Method: POST}
+        Delete:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: "/contacts/{email}", Method: DELETE}
+
+  OnChunkFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: OnChunkLogs
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-on-chunk
+      Handler: on_chunk.handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Events:
+        ChunkUploaded:
+          Type: S3
+          Properties:
+            Bucket: !Ref VideoBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - {Name: prefix, Value: raw/}
+                  - {Name: suffix, Value: .mp4}
+
+  SweeperFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: SweeperLogs
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-sweeper
+      Handler: sweeper.handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 30
+      Events:
+        EveryMinute:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 minute)
+            Description: Merge sessions with no new chunk for IdleTimeoutSeconds
+
+  MergeFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: MergeLogs
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-merge
+      Handler: merge.handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      MemorySize: 2048
+      Timeout: 300
+      EphemeralStorage: {Size: 4096}  # /tmp holds chunks + output
+      Layers: [!Ref FfmpegLayer]
+      Environment:
+        Variables:
+          FFMPEG_PATH: /opt/bin/ffmpeg
+      Events:
+        MergeJobs:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt MergeQueue.Arn
+            BatchSize: 1
+            ScalingConfig: {MaximumConcurrency: 2}  # never more than 2 merges at once
+
+Outputs:
+  ApiUrl:
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  BucketName:
+    Value: !Ref VideoBucket
+  Region:
+    Value: !Ref AWS::Region
