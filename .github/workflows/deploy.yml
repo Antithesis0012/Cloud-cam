@@ -64,12 +64,13 @@ jobs:
           aws sts get-caller-identity
 
       # 7. Deploy backend
+            # 7. Deploy backend
       - name: Deploy backend
-  run: |
-    chmod +x backend/scripts/deploy.sh
-    chmod +x backend/scripts/fetch_ffmpeg.sh
-    cd backend
-    ./scripts/deploy.sh
+        run: |
+          chmod +x backend/scripts/deploy.sh
+          chmod +x backend/scripts/fetch_ffmpeg.sh
+          cd backend
+          ./scripts/deploy.sh
 
       # 8. Cleanup credentials
       - name: Cleanup
