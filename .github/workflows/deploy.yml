@@ -1,0 +1,78 @@
+name: Backend CI/CD
+
+on:
+  push:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    name: Deploy AWS Backend
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Download repository
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # 2. Install Python
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      # 3. Install AWS SAM
+      - name: Install AWS SAM CLI
+        run: |
+          pip install --user aws-sam-cli
+
+      # 4. Configure AWS credentials
+      - name: Configure AWS credentials
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+        run: |
+          mkdir -p .aws
+
+          printf '[default]\naws_access_key_id=%s\naws_secret_access_key=%s\naws_session_token=%s\n' \
+            "$AWS_ACCESS_KEY_ID" \
+            "$AWS_SECRET_ACCESS_KEY" \
+            "$AWS_SESSION_TOKEN" > .aws/credentials
+
+          printf '[default]\nregion=us-east-1\n' > .aws/config
+
+      # 5. Generate deployment environment
+      - name: Configure deployment
+        env:
+          OPS_EMAIL: ${{ secrets.OPS_EMAIL }}
+        run: |
+          cat > backend/deploy.env <<EOF
+          OPS_EMAIL=$OPS_EMAIL
+          STACK_NAME=ecc
+          REGION=us-east-1
+          IDLE_TIMEOUT_SECONDS=60
+          EOF
+
+      # 6. Verify AWS credentials
+      - name: Verify AWS connection
+        run: |
+          export AWS_SHARED_CREDENTIALS_FILE="$PWD/.aws/credentials"
+          export AWS_CONFIG_FILE="$PWD/.aws/config"
+          aws sts get-caller-identity
+
+      # 7. Deploy backend
+      - name: Deploy backend
+        run: |
+          chmod +x backend/scripts/deploy.sh
+          cd backend
+          ./scripts/deploy.sh
+
+      # 8. Cleanup credentials
+      - name: Cleanup
+        if: always()
+        run: |
+          rm -rf .aws
+          rm -f backend/deploy.env
