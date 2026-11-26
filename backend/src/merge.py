@@ -101,7 +101,7 @@ def _finish(uid, sid, attrs):
         ReturnValues="ALL_NEW",
     )["Attributes"]
     if item.get("dirty"):
-        # Chunks arrived cicd 7:33during the merge: go back to RECORDING so the
+        # Chunks arrived cicd 7:33 16:57during the merge: go back to RECORDING so the
         # sweeper (or the completeness check) triggers another merge.
         sessions.update_item(
             Key={"userId": uid, "sessionId": sid},
